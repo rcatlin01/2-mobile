@@ -1,0 +1,1080 @@
+// ==UserScript==
+// @name         2MF Auto Auction House
+// @namespace    https://2mobilefootball.com/
+// @version      1.2.0
+// @description  Auto-refreshes and buys matching deals in the 2mobilefootball.com Auction House
+// @match        https://2mobilefootball.com/*
+// @match        https://*.2mobilefootball.com/*
+// @updateURL    https://raw.githubusercontent.com/rcatlin01/2-mobile/main/2mf-auto-auction.user.js
+// @downloadURL  https://raw.githubusercontent.com/rcatlin01/2-mobile/main/2mf-auto-auction.user.js
+// @grant        unsafeWindow
+// @run-at       document-idle
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const PANEL_ID = 'tmf-ah-panel';
+  const EVENT_PANEL_ID = 'tmf-auto-panel';
+  const STORAGE_KEY = '2mf_ah_cfg_v2';
+  const LEGACY_STORAGE_KEY = '2mf_ah_cfg_v1';
+  const TICK_MS = 40;
+  const FAILED_TTL_MS = 6000;
+  const OPEN_TIMEOUT_MS = 1500;
+  const BUY_STUCK_TIMEOUT_MS = 1800;
+  const CONFIRM_TIMEOUT_MS = 500;
+
+  // Clean up any previous instance if re-pasted into DevTools Console.
+  try {
+    const prevLocal = window.__2mfAhAuto;
+    if (prevLocal && typeof prevLocal.destroy === 'function') prevLocal.destroy();
+  } catch {
+    // Ignore cleanup errors.
+  }
+  try {
+    const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : null;
+    if (pageWin && pageWin !== window && pageWin.__2mfAhAuto && typeof pageWin.__2mfAhAuto.destroy === 'function') {
+      pageWin.__2mfAhAuto.destroy();
+    }
+  } catch {
+    // Ignore cross-compartment cleanup errors.
+  }
+
+  const DEFAULT_CONFIG = {
+    maxBuyPrice: 500,
+    maxBuys: 10,
+    refreshMs: 650,
+    clickDelayMs: 50,
+  };
+
+  function clampNum(val, min, max, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  }
+
+  function loadConfig() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          maxBuyPrice: clampNum(parsed.maxBuyPrice, 0, 100000000, DEFAULT_CONFIG.maxBuyPrice),
+          maxBuys: clampNum(parsed.maxBuys, 0, 10000, DEFAULT_CONFIG.maxBuys),
+          refreshMs: clampNum(parsed.refreshMs, 400, 60000, DEFAULT_CONFIG.refreshMs),
+          clickDelayMs: clampNum(parsed.clickDelayMs, 0, 3000, DEFAULT_CONFIG.clickDelayMs),
+        };
+      }
+      const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw);
+        return {
+          maxBuyPrice: clampNum(legacy.maxBuyPrice, 0, 100000000, DEFAULT_CONFIG.maxBuyPrice),
+          maxBuys: clampNum(legacy.maxBuys, 0, 10000, DEFAULT_CONFIG.maxBuys),
+          refreshMs: DEFAULT_CONFIG.refreshMs,
+          clickDelayMs: DEFAULT_CONFIG.clickDelayMs,
+        };
+      }
+      return { ...DEFAULT_CONFIG };
+    } catch {
+      return { ...DEFAULT_CONFIG };
+    }
+  }
+
+  function saveConfig() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+    } catch {
+      // Ignore storage errors (private mode / quota).
+    }
+  }
+
+  let cfg = loadConfig();
+  let running = false;
+  let phase = 'idle'; // 'idle' | 'opening' | 'buying' | 'confirming'
+  let buys = 0;
+  let spent = 0;
+  let refreshes = 0;
+  let lastRefreshAt = 0;
+  let modalOpenedAt = 0;
+  let modalClosedAt = 0;
+  let buyClickedAt = 0;
+  let preBuyCoins = null;
+  let pendingCardKey = null;
+  let pendingPrice = 0;
+  let baselineToast = '';
+  let statusText = 'Idle';
+  let intervalId = null;
+  const failedCards = new Map();
+  const timers = new Set();
+
+  function trackTimeout(fn, ms) {
+    const id = setTimeout(() => {
+      timers.delete(id);
+      fn();
+    }, ms);
+    timers.add(id);
+    return id;
+  }
+
+  function clearAllTimers() {
+    for (const id of timers) {
+      clearTimeout(id);
+    }
+    timers.clear();
+  }
+
+  function setStatus(text) {
+    statusText = text;
+    if (ui.status) ui.status.textContent = text;
+  }
+
+  function updateCounters() {
+    if (ui.counters) {
+      ui.counters.textContent = `Buys: ${buys} (${spent.toLocaleString()}c) • Ref: ${refreshes}`;
+    }
+  }
+
+  function pruneFailedCards(now) {
+    for (const [key, expiresAt] of failedCards.entries()) {
+      if (now >= expiresAt) failedCards.delete(key);
+    }
+  }
+
+  function markFailed(key, ttlMs = FAILED_TTL_MS) {
+    if (!key) return;
+    failedCards.set(key, Date.now() + ttlMs);
+  }
+
+  // ---- DOM helpers ----
+
+  function normText(el) {
+    return ((el && (el.innerText || el.textContent)) || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toUpperCase();
+  }
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.closest('#' + PANEL_ID)) return false;
+    if (el.closest('#' + EVENT_PANEL_ID)) return false;
+    if (el.closest('[hidden]')) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute('aria-disabled') === 'true') return false;
+
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    if (parseFloat(style.opacity) <= 0.05) return false;
+    if (style.pointerEvents === 'none') return false;
+
+    const rect = el.getBoundingClientRect();
+    return rect.width > 8 && rect.height > 8;
+  }
+
+  function parseCoins(str) {
+    if (str == null) return null;
+    const cleaned = String(str).trim();
+    if (!cleaned || cleaned.includes('--')) return null;
+    const match = cleaned.match(/([0-9][0-9,]*)/);
+    if (!match) return null;
+    const num = Number(match[1].replace(/,/g, ''));
+    if (!Number.isInteger(num) || num <= 0) return null;
+    return num;
+  }
+
+  function countOccurrences(haystack, needle) {
+    if (!haystack || !needle) return 0;
+    let count = 0;
+    let idx = 0;
+    while (true) {
+      idx = haystack.indexOf(needle, idx);
+      if (idx === -1) break;
+      count += 1;
+      idx += needle.length;
+    }
+    return count;
+  }
+
+  function clickElement(el) {
+    if (!el) return;
+    el.click();
+  }
+
+  function isOnAuctionBrowse() {
+    const app = document.getElementById('app');
+    if (!app) return false;
+
+    const dataKey = (app.getAttribute('data-key') || '').toLowerCase();
+    const isMarket = app.classList.contains('scr-market') || dataKey.startsWith('market');
+    if (!isMarket) return false;
+
+    const game = document.getElementById('game');
+    if (game && !game.hasAttribute('hidden') && isVisible(game)) return false;
+
+    if (dataKey.startsWith('market/') && dataKey !== 'market/buy') return false;
+
+    const tabs = app.querySelectorAll('button, [role="tab"], [role="button"], a');
+    for (const tab of tabs) {
+      if (!isVisible(tab)) continue;
+      if (normText(tab) === 'BROWSE' && tab.getAttribute('aria-selected') === 'false') {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function getOpenModal() {
+    const modal = document.querySelector('dialog#modal[open]');
+    return modal && isVisible(modal) ? modal : null;
+  }
+
+  function findModalBuyNowButton(modal) {
+    if (!modal) return null;
+    const buttons = modal.querySelectorAll('button, [role="button"]');
+    for (const el of buttons) {
+      if (!isVisible(el)) continue;
+      const text = normText(el);
+      if (!text.startsWith('BUY NOW')) continue;
+      const pricePart = text.slice('BUY NOW'.length).trim();
+      const price = parseCoins(pricePart);
+      return { el, price, text };
+    }
+    return null;
+  }
+
+  function findModalCloseButton(modal) {
+    if (!modal) return null;
+    const buttons = modal.querySelectorAll('button, [role="button"]');
+    for (const el of buttons) {
+      if (!isVisible(el)) continue;
+      const text = normText(el);
+      const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`;
+      if (text === '×' || text === '✕' || text === 'X' || text === 'CLOSE' || /close/i.test(label)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function findRefreshButton() {
+    const app = document.getElementById('app') || document;
+
+    // Primary: explicit refresh/reload metadata or label.
+    const buttons = app.querySelectorAll('button, [role="button"]');
+    for (const el of buttons) {
+      if (!isVisible(el)) continue;
+      if (el.closest('dialog#modal')) continue;
+      const meta = [
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('title') || '',
+        el.getAttribute('data-action') || '',
+        el.getAttribute('data-g') || '',
+        normText(el),
+      ].join(' ');
+      if (/refresh|reload/i.test(meta)) return el;
+    }
+
+    // Fallback: rightmost visible button on the tab row to the right of "JUST SOLD".
+    const candidates = app.querySelectorAll('button, [role="tab"], [role="button"], a, div, span');
+    let anchor = null;
+    for (const el of candidates) {
+      if (!isVisible(el)) continue;
+      if (el.closest('dialog#modal')) continue;
+      const text = normText(el);
+      if (text === 'JUST SOLD' || text === 'MY BIDS') {
+        if (text === 'JUST SOLD') {
+          anchor = el;
+          break;
+        }
+        if (!anchor) anchor = el;
+      }
+    }
+    if (!anchor) return null;
+
+    const anchorRect = anchor.getBoundingClientRect();
+    let row = anchor.parentElement;
+    while (row && row !== app && !normText(row).includes('BROWSE')) {
+      row = row.parentElement;
+    }
+    if (!row || !normText(row).includes('BROWSE')) return null;
+
+    const rowButtons = row.querySelectorAll('button, [role="button"]');
+    let best = null;
+    let bestRight = -Infinity;
+    for (const btn of rowButtons) {
+      if (!isVisible(btn)) continue;
+      if (btn.closest('dialog#modal')) continue;
+      const rect = btn.getBoundingClientRect();
+      if (rect.left >= anchorRect.right - 20 && rect.right > bestRight) {
+        best = btn;
+        bestRight = rect.right;
+      }
+    }
+    return best;
+  }
+
+  function extractBuyNowPriceFromCardText(text) {
+    const match = text.match(/BUY NOW\s*[^0-9-]*([0-9][0-9,]*|--)/);
+    if (!match) return null;
+    return parseCoins(match[1]);
+  }
+
+  function buildCardObject(el) {
+    const text = normText(el);
+    if (!text) return null;
+    if (
+      text.includes('SOLD') ||
+      text.includes('EXPIRED') ||
+      text.includes('ENDED') ||
+      text.includes('00:00:00')
+    ) {
+      return null;
+    }
+    const price = extractBuyNowPriceFromCardText(text);
+    if (price === null) return null;
+
+    const label = text.slice(0, 60);
+    const key = `${text.replace(/\d{2}:\d{2}:\d{2}/g, '').slice(0, 80)}::${price}`;
+    return { el, price, key, label };
+  }
+
+  function findListingCards() {
+    const app = document.getElementById('app');
+    if (!app) return [];
+
+    const skipContainer = (el) =>
+      Boolean(el.closest('dialog#modal') || el.closest('#toasts') || el.closest('header') || el.closest('nav'));
+
+    let rawElements = [];
+
+    // Primary: explicit auction card classes/attributes.
+    const explicit = app.querySelectorAll('.lot, [data-lot], [data-auction]');
+    for (const el of explicit) {
+      if (!isVisible(el) || skipContainer(el)) continue;
+      if (normText(el).includes('BUY NOW')) {
+        rawElements.push(el);
+      }
+    }
+
+    // Fallback: locate elements containing "BUY NOW" and climb to the single-card container.
+    if (rawElements.length === 0) {
+      const seen = new Set();
+      const all = app.querySelectorAll('button, article, li, div, span');
+      for (const el of all) {
+        if (!isVisible(el) || skipContainer(el)) continue;
+        const text = normText(el);
+        if (!text.includes('BUY NOW')) continue;
+        if (countOccurrences(text, 'BUY NOW') !== 1) continue;
+
+        let card = el;
+        while (card && card !== app) {
+          const ct = normText(card);
+          if (ct.includes('START PRICE') && ct.includes('BUY NOW') && countOccurrences(ct, 'BUY NOW') === 1) {
+            break;
+          }
+          if (countOccurrences(ct, 'BUY NOW') > 1) {
+            card = null;
+            break;
+          }
+          card = card.parentElement;
+        }
+        if (!card || card === app || skipContainer(card)) continue;
+        if (!seen.has(card)) {
+          seen.add(card);
+          rawElements.push(card);
+        }
+      }
+    }
+
+    // Deduplicate ancestor/descendant overlaps by keeping the smallest element.
+    const unique = rawElements.filter(
+      (el) => !rawElements.some((other) => other !== el && el.contains(other))
+    );
+
+    const cards = [];
+    for (const el of unique) {
+      const obj = buildCardObject(el);
+      if (obj) cards.push(obj);
+    }
+
+    return cards;
+  }
+
+  function isQualifyingCard(card) {
+    if (!card) return false;
+    if (failedCards.has(card.key)) return false;
+    if (cfg.maxBuyPrice > 0 && card.price > cfg.maxBuyPrice) return false;
+    return true;
+  }
+
+  function findFirstQualifyingCard() {
+    const app = document.getElementById('app');
+    if (!app) return null;
+
+    const skipContainer = (el) =>
+      Boolean(el.closest('dialog#modal') || el.closest('#toasts') || el.closest('header') || el.closest('nav'));
+
+    // Fast path: check explicit auction cards in DOM order and return immediately on first match.
+    const explicit = app.querySelectorAll('.lot, [data-lot], [data-auction]');
+    for (const el of explicit) {
+      if (!isVisible(el) || skipContainer(el)) continue;
+      if (!normText(el).includes('BUY NOW')) continue;
+      const card = buildCardObject(el);
+      if (isQualifyingCard(card)) return card;
+    }
+
+    const cards = findListingCards();
+    for (const card of cards) {
+      if (isQualifyingCard(card)) return card;
+    }
+    return null;
+  }
+
+  function isRefreshingSpinnerVisible() {
+    const app = document.getElementById('app');
+    if (!app) return false;
+    const candidates = app.querySelectorAll('[class*="spin"], [class*="load"], [aria-busy="true"]');
+    for (const el of candidates) {
+      if (el.closest('dialog#modal')) continue;
+      if (isVisible(el)) return true;
+    }
+    return false;
+  }
+
+  function getToastText() {
+    const toasts = document.getElementById('toasts');
+    return toasts ? normText(toasts) : '';
+  }
+
+  function readHeaderCoins() {
+    const app = document.getElementById('app');
+    if (!app) return null;
+
+    const candidates = app.querySelectorAll('div, span, button, a, p, strong');
+    let bestEl = null;
+    let bestCoins = null;
+    let bestLen = Infinity;
+
+    for (const el of candidates) {
+      if (!isVisible(el)) continue;
+      if (el.closest('dialog#modal') || el.closest('#toasts')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 0 || rect.top >= 110) continue;
+
+      const text = normText(el);
+      if (!text || !text.includes('COINS')) continue;
+
+      const exact = text.match(/^COINS\s+([0-9][0-9,]*)$/);
+      const match = exact || text.match(/COINS\s*[^0-9]*([0-9][0-9,]*)/);
+      if (!match) continue;
+
+      const num = Number(match[1].replace(/,/g, ''));
+      if (!Number.isInteger(num) || num < 0) continue;
+
+      // Prefer exact "COINS <number>" and the smallest matching element.
+      const score = exact ? text.length : text.length + 1000;
+      if (score < bestLen || (bestEl && bestEl.contains(el))) {
+        bestEl = el;
+        bestCoins = num;
+        bestLen = score;
+      }
+    }
+
+    return bestCoins;
+  }
+
+  function hasPositiveWinToast() {
+    const text = getToastText();
+    if (!text || text === baselineToast) return false;
+    if (text.includes('SOMEONE') || text.includes('ALREADY')) return false;
+    return /\b(BOUGHT|WON|PURCHASED|YOURS)\b/.test(text);
+  }
+
+  function readRecentToastError() {
+    const text = getToastText();
+    if (!text || text === baselineToast) return null;
+
+    const fatalPhrases = [
+      'NOT ENOUGH COINS',
+      'INSUFFICIENT',
+      'RATE LIMIT',
+      'TOO MANY REQUESTS',
+      'COOLDOWN',
+      'BANNED',
+      'BLOCKED',
+    ];
+    for (const phrase of fatalPhrases) {
+      if (text.includes(phrase)) {
+        return { kind: 'fatal', phrase };
+      }
+    }
+
+    const transientPhrases = [
+      'ALREADY SOLD',
+      'SOMEONE ELSE',
+      'TOO LATE',
+      'NO LONGER',
+      'OUTBID',
+      'MISSED',
+      'GONE',
+      'ENDED',
+      'EXPIRED',
+      'UNAVAILABLE',
+      'FAILED',
+    ];
+    for (const phrase of transientPhrases) {
+      if (text.includes(phrase)) {
+        return { kind: 'transient', phrase };
+      }
+    }
+
+    return null;
+  }
+
+  // ---- State machine ----
+
+  function resetPending() {
+    phase = 'idle';
+    pendingCardKey = null;
+    pendingPrice = 0;
+    modalOpenedAt = 0;
+    modalClosedAt = 0;
+    buyClickedAt = 0;
+    preBuyCoins = null;
+  }
+
+  function promotePanel(panel) {
+    if (!panel || !panel.isConnected) return;
+    try {
+      if (typeof panel.showPopover === 'function' && !panel.matches(':popover-open')) {
+        panel.showPopover();
+      }
+    } catch {
+      // Ignore if popover API is unsupported or unavailable.
+    }
+  }
+
+  function ensurePanelMounted() {
+    if (!ui.panel) return;
+    const root = document.documentElement;
+    if (root && (!ui.panel.isConnected || ui.panel.parentElement !== root)) {
+      root.appendChild(ui.panel);
+    }
+    promotePanel(ui.panel);
+  }
+
+  function tick() {
+    ensurePanelMounted();
+    if (!running) return;
+
+    const now = Date.now();
+    pruneFailedCards(now);
+
+    if (!isOnAuctionBrowse()) {
+      setStatus('Go to Auctions → Browse');
+      return;
+    }
+
+    const toastErr = readRecentToastError();
+    if (toastErr && toastErr.kind === 'fatal') {
+      stop(`Stopped: ${toastErr.phrase}`);
+      return;
+    }
+
+    const modal = getOpenModal();
+
+    if (modal) {
+      const buyBtn = findModalBuyNowButton(modal);
+      if (!buyBtn) {
+        // User likely opened SEARCH filter modal or another dialog.
+        setStatus('Paused (modal open)');
+        return;
+      }
+
+      if (phase !== 'opening' && phase !== 'buying') {
+        // User manually opened a card; don't unexpectedly buy it.
+        setStatus('Paused (card open)');
+        return;
+      }
+
+      const price = buyBtn.price;
+      if (price === null || (cfg.maxBuyPrice > 0 && price > cfg.maxBuyPrice)) {
+        markFailed(pendingCardKey);
+        const closeBtn = findModalCloseButton(modal);
+        if (closeBtn) clickElement(closeBtn);
+        resetPending();
+        setStatus('Skipped over max price');
+        return;
+      }
+
+      if (phase === 'opening') {
+        phase = 'buying';
+        pendingPrice = price;
+        buyClickedAt = 0;
+        const delay = clampNum(cfg.clickDelayMs, 0, 3000, DEFAULT_CONFIG.clickDelayMs);
+
+        const executeBuy = (openModal) => {
+          if (!running || phase !== 'buying') return;
+          if (!openModal) return;
+          const currentBuy = findModalBuyNowButton(openModal);
+          if (!currentBuy || currentBuy.price === null) {
+            markFailed(pendingCardKey);
+            resetPending();
+            return;
+          }
+          if (cfg.maxBuyPrice > 0 && currentBuy.price > cfg.maxBuyPrice) {
+            markFailed(pendingCardKey);
+            const closeBtn = findModalCloseButton(openModal);
+            if (closeBtn) clickElement(closeBtn);
+            resetPending();
+            setStatus('Skipped over max price');
+            return;
+          }
+          pendingPrice = currentBuy.price;
+          preBuyCoins = readHeaderCoins();
+          baselineToast = getToastText();
+          buyClickedAt = Date.now();
+          setStatus(`Buying for ${currentBuy.price.toLocaleString()}c...`);
+          clickElement(currentBuy.el);
+        };
+
+        if (delay === 0) {
+          executeBuy(modal);
+        } else {
+          setStatus(`Buying ${price.toLocaleString()}c in ${delay}ms`);
+          trackTimeout(() => {
+            executeBuy(getOpenModal());
+          }, delay);
+        }
+        return;
+      }
+
+      if (phase === 'buying' && buyClickedAt > 0 && now - buyClickedAt > BUY_STUCK_TIMEOUT_MS) {
+        markFailed(pendingCardKey);
+        const closeBtn = findModalCloseButton(modal);
+        if (closeBtn) clickElement(closeBtn);
+        resetPending();
+        setStatus('Listing gone — resuming');
+      }
+      return;
+    }
+
+    // Modal just closed after a buy click — enter confirmation phase before counting.
+    if (phase === 'buying' && buyClickedAt > 0) {
+      phase = 'confirming';
+      modalClosedAt = now;
+    }
+
+    if (phase === 'confirming') {
+      if (toastErr && toastErr.kind === 'transient') {
+        markFailed(pendingCardKey);
+        baselineToast = getToastText();
+        resetPending();
+        setStatus('Missed listing — not counted');
+      } else {
+        const curCoins = readHeaderCoins();
+        const coinsDropped = preBuyCoins !== null && curCoins !== null && curCoins < preBuyCoins;
+        if (coinsDropped || hasPositiveWinToast()) {
+          buys += 1;
+          spent += pendingPrice;
+          updateCounters();
+          const boughtPrice = pendingPrice;
+          baselineToast = getToastText();
+          resetPending();
+          if (cfg.maxBuys > 0 && buys >= cfg.maxBuys) {
+            stop('Done: hit max buys');
+            return;
+          }
+          setStatus(`Won (${boughtPrice.toLocaleString()}c)!`);
+        } else if (now - modalClosedAt < CONFIRM_TIMEOUT_MS) {
+          return;
+        } else {
+          markFailed(pendingCardKey);
+          resetPending();
+          setStatus('Missed listing — not counted');
+        }
+      }
+      // Fall through so we immediately open the next deal or refresh on the same tick.
+    }
+
+    if (phase === 'opening' && modalOpenedAt > 0 && now - modalOpenedAt > OPEN_TIMEOUT_MS) {
+      markFailed(pendingCardKey);
+      resetPending();
+      setStatus('Card failed to open');
+      return;
+    }
+
+    if (phase !== 'idle') return;
+
+    // Look for the first qualifying deal in DOM order (left-to-right).
+    const target = findFirstQualifyingCard();
+    if (target) {
+      phase = 'opening';
+      pendingCardKey = target.key;
+      pendingPrice = target.price;
+      modalOpenedAt = now;
+      buyClickedAt = 0;
+      setStatus(`Opening ${target.price.toLocaleString()}c deal...`);
+      clickElement(target.el);
+      trackTimeout(tick, 15);
+      return;
+    }
+
+    // No deals on screen; refresh if interval elapsed and spinner isn't active.
+    const refreshWait = clampNum(cfg.refreshMs, 400, 60000, DEFAULT_CONFIG.refreshMs);
+    if (now - lastRefreshAt >= refreshWait) {
+      if (isRefreshingSpinnerVisible() && now - lastRefreshAt < 2500) {
+        return;
+      }
+      const refreshBtn = findRefreshButton();
+      if (!refreshBtn) {
+        lastRefreshAt = now;
+        setStatus('Refresh button not found');
+        return;
+      }
+      lastRefreshAt = now;
+      refreshes += 1;
+      updateCounters();
+      setStatus(`Refreshing... (#${refreshes})`);
+      clickElement(refreshBtn);
+    }
+  }
+
+  // ---- Control API ----
+
+  function start() {
+    if (running) return;
+    running = true;
+    resetPending();
+    lastRefreshAt = 0;
+    baselineToast = getToastText();
+    syncToggleButton();
+    setStatus('Running...');
+    tick();
+  }
+
+  function stop(reason = 'Stopped') {
+    running = false;
+    resetPending();
+    clearAllTimers();
+    syncToggleButton();
+    setStatus(reason);
+  }
+
+  function onGlobalKeydown(e) {
+    if (e.isTrusted && e.key === 'Escape' && running) {
+      stop('Stopped (Esc)');
+    }
+  }
+
+  function destroy() {
+    stop('Destroyed');
+    if (intervalId !== null) {
+      clearInterval(intervalId);
+      intervalId = null;
+    }
+    window.removeEventListener('keydown', onGlobalKeydown, true);
+    const existing = document.getElementById(PANEL_ID);
+    if (existing) existing.remove();
+    delete window.__2mfAhAuto;
+  }
+
+  function debug() {
+    const refreshBtn = findRefreshButton();
+    const cards = findListingCards();
+    const info = {
+      onAuctionBrowse: isOnAuctionBrowse(),
+      openModal: Boolean(getOpenModal()),
+      headerCoins: readHeaderCoins(),
+      refreshBtn,
+      cardsCount: cards.length,
+      cards: cards.map((c) => ({ price: c.price, label: c.label, el: c.el })),
+      config: { ...cfg },
+    };
+    console.log('[2MF AH Debug]', info);
+    return info;
+  }
+
+  // ---- Floating UI ----
+
+  const ui = {};
+
+  function syncToggleButton() {
+    if (!ui.toggleBtn) return;
+    if (running) {
+      ui.toggleBtn.textContent = 'Stop';
+      ui.toggleBtn.style.background = '#c0392b';
+      ui.toggleBtn.style.borderColor = '#e74c3c';
+    } else {
+      ui.toggleBtn.textContent = 'Start';
+      ui.toggleBtn.style.background = '#1e8449';
+      ui.toggleBtn.style.borderColor = '#2ecc71';
+    }
+  }
+
+  function makeField(labelText, value, onChange, extraAttrs = {}) {
+    const row = document.createElement('label');
+    row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:#d0d7de;';
+
+    const span = document.createElement('span');
+    span.textContent = labelText;
+    span.style.cssText = 'white-space:nowrap;flex-shrink:0;';
+
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.value = String(value);
+    Object.entries(extraAttrs).forEach(([k, v]) => input.setAttribute(k, String(v)));
+    input.style.cssText = [
+      'width:96px',
+      'padding:2px 5px',
+      'font-size:11px',
+      'color:#fff',
+      'background:rgba(255,255,255,0.1)',
+      'border:1px solid rgba(255,255,255,0.2)',
+      'border-radius:4px',
+      'outline:none',
+      'box-sizing:border-box',
+    ].join(';');
+
+    input.addEventListener('change', () => {
+      const next = onChange(input.value);
+      input.value = String(next);
+      saveConfig();
+    });
+    input.addEventListener('keydown', (e) => e.stopPropagation());
+    input.addEventListener('keyup', (e) => e.stopPropagation());
+
+    row.appendChild(span);
+    row.appendChild(input);
+    return { row, input };
+  }
+
+  function buildPanel() {
+    const panel = document.createElement('div');
+    panel.id = PANEL_ID;
+    panel.setAttribute('popover', 'manual');
+    panel.style.cssText = [
+      'all:initial',
+      'position:fixed !important',
+      'inset:auto !important',
+      'bottom:36px !important',
+      'right:12px !important',
+      'top:auto !important',
+      'left:auto !important',
+      'margin:0 !important',
+      'display:block !important',
+      'visibility:visible !important',
+      'opacity:1 !important',
+      'z-index:2147483647 !important',
+      'pointer-events:auto !important',
+      'box-sizing:border-box !important',
+      'width:235px !important',
+      'padding:8px 10px !important',
+      'background:rgba(13,17,23,0.92) !important',
+      'color:#f0f6fc !important',
+      'border:1px solid rgba(255,255,255,0.22) !important',
+      'border-radius:8px !important',
+      'box-shadow:0 6px 20px rgba(0,0,0,0.45) !important',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif !important',
+      'font-size:12px !important',
+      'line-height:1.35 !important',
+      'backdrop-filter:blur(6px)',
+      'user-select:none',
+    ].join(';');
+
+    const header = document.createElement('div');
+    header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
+
+    const title = document.createElement('strong');
+    title.textContent = '2MF AH Sniper';
+    title.style.cssText = 'font-size:12px;letter-spacing:0.3px;';
+
+    const collapseBtn = document.createElement('button');
+    collapseBtn.type = 'button';
+    collapseBtn.textContent = '–';
+    collapseBtn.title = 'Collapse / expand';
+    collapseBtn.style.cssText = [
+      'width:20px',
+      'height:20px',
+      'padding:0',
+      'line-height:18px',
+      'text-align:center',
+      'font-size:14px',
+      'color:#f0f6fc',
+      'background:rgba(255,255,255,0.1)',
+      'border:1px solid rgba(255,255,255,0.2)',
+      'border-radius:4px',
+      'cursor:pointer',
+    ].join(';');
+
+    header.appendChild(title);
+    header.appendChild(collapseBtn);
+
+    const body = document.createElement('div');
+    body.style.cssText = 'display:flex;flex-direction:column;gap:6px;';
+
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.style.cssText = [
+      'width:100%',
+      'padding:5px 8px',
+      'font-size:12px',
+      'font-weight:600',
+      'color:#fff',
+      'border:1px solid #2ecc71',
+      'border-radius:5px',
+      'cursor:pointer',
+    ].join(';');
+    toggleBtn.addEventListener('click', () => {
+      if (running) stop('Stopped');
+      else start();
+    });
+    ui.toggleBtn = toggleBtn;
+
+    const countersEl = document.createElement('div');
+    countersEl.style.cssText = 'font-size:11px;color:#9da7b3;text-align:center;';
+    ui.counters = countersEl;
+    updateCounters();
+
+    const statusEl = document.createElement('div');
+    statusEl.textContent = statusText;
+    statusEl.style.cssText = [
+      'padding:3px 6px',
+      'font-size:11px',
+      'color:#c9d1d9',
+      'background:rgba(255,255,255,0.06)',
+      'border-radius:4px',
+      'white-space:nowrap',
+      'overflow:hidden',
+      'text-overflow:ellipsis',
+    ].join(';');
+    ui.status = statusEl;
+
+    const fieldsWrap = document.createElement('div');
+    fieldsWrap.style.cssText = 'display:flex;flex-direction:column;gap:4px;margin-top:2px;';
+
+    fieldsWrap.appendChild(
+      makeField(
+        'Max Buy (0=any)',
+        cfg.maxBuyPrice,
+        (v) => {
+          cfg.maxBuyPrice = clampNum(v, 0, 100000000, DEFAULT_CONFIG.maxBuyPrice);
+          return cfg.maxBuyPrice;
+        },
+        { min: 0, step: 50 }
+      ).row
+    );
+    fieldsWrap.appendChild(
+      makeField(
+        'Max Buys (0=∞)',
+        cfg.maxBuys,
+        (v) => {
+          cfg.maxBuys = clampNum(v, 0, 10000, DEFAULT_CONFIG.maxBuys);
+          return cfg.maxBuys;
+        },
+        { min: 0, step: 1 }
+      ).row
+    );
+    fieldsWrap.appendChild(
+      makeField(
+        'Refresh (ms)',
+        cfg.refreshMs,
+        (v) => {
+          cfg.refreshMs = clampNum(v, 400, 60000, DEFAULT_CONFIG.refreshMs);
+          return cfg.refreshMs;
+        },
+        { min: 400, max: 60000, step: 50 }
+      ).row
+    );
+    fieldsWrap.appendChild(
+      makeField(
+        'Buy Delay (ms)',
+        cfg.clickDelayMs,
+        (v) => {
+          cfg.clickDelayMs = clampNum(v, 0, 3000, DEFAULT_CONFIG.clickDelayMs);
+          return cfg.clickDelayMs;
+        },
+        { min: 0, max: 3000, step: 10 }
+      ).row
+    );
+
+    const hint = document.createElement('div');
+    hint.textContent = 'Press Esc to stop • Set SEARCH filter first';
+    hint.style.cssText = 'font-size:10px;color:#8b949e;text-align:center;';
+
+    let collapsed = false;
+    collapseBtn.addEventListener('click', () => {
+      collapsed = !collapsed;
+      body.style.display = collapsed ? 'none' : 'flex';
+      collapseBtn.textContent = collapsed ? '+' : '–';
+      header.style.marginBottom = collapsed ? '0' : '6px';
+    });
+
+    body.appendChild(toggleBtn);
+    body.appendChild(countersEl);
+    body.appendChild(statusEl);
+    body.appendChild(fieldsWrap);
+    body.appendChild(hint);
+
+    panel.appendChild(header);
+    panel.appendChild(body);
+    ui.panel = panel;
+    document.documentElement.appendChild(panel);
+    promotePanel(panel);
+
+    syncToggleButton();
+  }
+
+  function exposeApi(name, api) {
+    window[name] = api;
+    try {
+      const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : null;
+      if (pageWin && pageWin !== window) {
+        if (typeof cloneInto === 'function' && typeof exportFunction === 'function') {
+          const exported = {};
+          for (const [k, v] of Object.entries(api)) {
+            if (typeof v === 'function') {
+              exported[k] = exportFunction(
+                (...args) => {
+                  const res = v(...args);
+                  if (res && typeof res === 'object') {
+                    try {
+                      return cloneInto(res, pageWin, { cloneFunctions: false });
+                    } catch {
+                      return undefined;
+                    }
+                  }
+                  return res;
+                },
+                pageWin
+              );
+            } else {
+              exported[k] = v;
+            }
+          }
+          pageWin[name] = cloneInto(exported, pageWin, { cloneFunctions: true });
+        } else {
+          pageWin[name] = api;
+        }
+      }
+    } catch {
+      // Ignore cross-compartment export issues.
+    }
+  }
+
+  buildPanel();
+  window.addEventListener('keydown', onGlobalKeydown, true);
+  intervalId = setInterval(tick, TICK_MS);
+
+  exposeApi('__2mfAhAuto', {
+    start,
+    stop,
+    destroy,
+    getConfig: () => ({ ...cfg }),
+    debug,
+  });
+
+  console.log('[2MF AH] Ready. Set your SEARCH filter on Auctions → Browse, configure Max Buy, and click Start.');
+})();
