@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         2MF Auto Auction House
 // @namespace    https://2mobilefootball.com/
-// @version      1.3.2
+// @version      1.3.3
 // @description  Auto-refreshes and buys matching deals in the 2mobilefootball.com Auction House
 // @match        https://2mobilefootball.com/*
 // @match        https://*.2mobilefootball.com/*
@@ -21,6 +21,7 @@
   const TICK_MS = 40;
   const HOT_BURST_DEBOUNCE_MS = 100;
   const HOT_BURST_DURATION_MS = 15000;
+  const LOAD_FAILSAFE_MS = 3500;
   const FAILED_TTL_MS = 2000;
   const OPEN_TIMEOUT_MS = 1500;
   const BUY_STUCK_TIMEOUT_MS = 1800;
@@ -470,30 +471,42 @@
     return null;
   }
 
-  function isBrowseLoading() {
+  function hasVisibleBrowseContent() {
     const app = document.getElementById('app');
-    if (!app) return false;
-    const text = normText(app);
-    if (
-      text.includes('NOBODY IS SELLING') ||
-      text.includes('BUY NOW') ||
-      text.includes('START PRICE')
-    ) {
-      return false;
+    if (!app) return true;
+
+    const skip = (el) =>
+      Boolean(el.closest('dialog#modal') || el.closest('#toasts') || el.closest('header') || el.closest('nav'));
+
+    // Check 1: any visible auction card (including ITEM SOLD cards).
+    const lotEls = app.querySelectorAll('.lot, [data-lot], [data-auction]');
+    for (const el of lotEls) {
+      if (!isVisible(el) || skip(el)) continue;
+      return true;
     }
-    return true;
+
+    // Check 2: visible empty-state message element (not whole #app text).
+    const emptyPhrases = ['NOBODY IS SELLING', 'TRY A WIDER SEARCH', 'NO AUCTIONS'];
+    const msgEls = app.querySelectorAll('p, div, span, h2, h3');
+    for (const el of msgEls) {
+      if (!isVisible(el) || skip(el)) continue;
+      const text = normText(el);
+      if (!text || text.length >= 140) continue;
+      if (emptyPhrases.some((p) => text.includes(p))) return true;
+    }
+
+    // Check 3: fallback listing card check if cards don't use .lot attributes.
+    if (findListingCards().length > 0) return true;
+
+    return false;
+  }
+
+  function isBrowseLoading() {
+    return !hasVisibleBrowseContent();
   }
 
   function isRefreshingSpinnerVisible() {
-    if (isBrowseLoading()) return true;
-    const app = document.getElementById('app');
-    if (!app) return false;
-    const candidates = app.querySelectorAll('[class*="spin"], [class*="load"], [aria-busy="true"]');
-    for (const el of candidates) {
-      if (el.closest('dialog#modal')) continue;
-      if (isVisible(el)) return true;
-    }
-    return false;
+    return isBrowseLoading();
   }
 
   function getToastText() {
@@ -949,8 +962,8 @@
     }
 
     // Wait for an in-flight refresh to finish rendering before firing the next one.
-    const loading = isBrowseLoading();
-    if (loading && now - lastRefreshAt < 1200) {
+    if (isBrowseLoading() && lastRefreshAt > 0 && now - lastRefreshAt < LOAD_FAILSAFE_MS) {
+      setStatus('Loading results...');
       return;
     }
 
@@ -976,12 +989,9 @@
       }
     }
 
-    // Refresh if interval elapsed and spinner isn't active.
+    // Refresh if interval elapsed.
     const refreshWait = clampNum(cfg.refreshMs, 250, 60000, DEFAULT_CONFIG.refreshMs);
     if (now - lastRefreshAt >= refreshWait) {
-      if (isRefreshingSpinnerVisible() && now - lastRefreshAt < 2500) {
-        return;
-      }
       if (!refreshBtn) {
         lastRefreshAt = now;
         setStatus('Refresh button not found');

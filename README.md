@@ -8,7 +8,7 @@ Open any raw script link below in a browser with Tampermonkey installed and clic
 
 - **2MF Auto Event** (`v1.1.3`) — automates repetitive live events (`PLAY AGAIN` → playcall → `SNAP` → bullet throw → cutscene skip):
   https://raw.githubusercontent.com/rcatlin01/2-mobile/main/2mf-auto-event.user.js
-- **2MF Auto Auction House** (`v1.3.2`) — uses `MutationObserver` for instant card/modal reaction, 0 ms buy-through, 15s hot-drop burst refresh after `New` appears, optional 5-minute drop window (±30s default), and refund-safe win counting:
+- **2MF Auto Auction House** (`v1.3.3`) — uses `MutationObserver` for instant card/modal reaction, 0 ms buy-through, load-safe 15s hot-drop burst refresh after `New` appears, optional 5-minute drop window (±30s default), and refund-safe win counting:
   https://raw.githubusercontent.com/rcatlin01/2-mobile/main/2mf-auto-auction.user.js
 - **2MF Auto Packs** (`v1.0.1`) — opens saved packs in `Store → My Packs` with optional pack filter and bulk quick-sell:
   https://raw.githubusercontent.com/rcatlin01/2-mobile/main/2mf-auto-packs.user.js
