@@ -45,6 +45,8 @@
     maxBuys: 10,
     refreshMs: 650,
     clickDelayMs: 50,
+    useDropWindow: true,
+    dropWindowSec: 30,
   };
 
   function clampNum(val, min, max, fallback) {
@@ -63,6 +65,11 @@
           maxBuys: clampNum(parsed.maxBuys, 0, 10000, DEFAULT_CONFIG.maxBuys),
           refreshMs: clampNum(parsed.refreshMs, 400, 60000, DEFAULT_CONFIG.refreshMs),
           clickDelayMs: clampNum(parsed.clickDelayMs, 0, 3000, DEFAULT_CONFIG.clickDelayMs),
+          useDropWindow:
+            parsed.useDropWindow !== undefined
+              ? Boolean(parsed.useDropWindow)
+              : DEFAULT_CONFIG.useDropWindow,
+          dropWindowSec: clampNum(parsed.dropWindowSec, 5, 145, DEFAULT_CONFIG.dropWindowSec),
         };
       }
       const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
@@ -73,6 +80,8 @@
           maxBuys: clampNum(legacy.maxBuys, 0, 10000, DEFAULT_CONFIG.maxBuys),
           refreshMs: DEFAULT_CONFIG.refreshMs,
           clickDelayMs: DEFAULT_CONFIG.clickDelayMs,
+          useDropWindow: DEFAULT_CONFIG.useDropWindow,
+          dropWindowSec: DEFAULT_CONFIG.dropWindowSec,
         };
       }
       return { ...DEFAULT_CONFIG };
@@ -565,6 +574,23 @@
     promotePanel(ui.panel);
   }
 
+  function getDropWindowState(nowMs) {
+    const secIn5Min = ((Math.floor(nowMs / 1000) % 300) + 300) % 300;
+    const windowSec = clampNum(cfg.dropWindowSec, 5, 145, DEFAULT_CONFIG.dropWindowSec);
+    const distToMark = Math.min(secIn5Min, 300 - secIn5Min);
+    return {
+      active: distToMark <= windowSec,
+      secUntilStart: Math.max(0, 300 - windowSec - secIn5Min),
+    };
+  }
+
+  function formatCountdown(totalSec) {
+    const s = Math.max(0, Math.floor(totalSec));
+    const mins = Math.floor(s / 60);
+    const secs = s % 60;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+
   function tick() {
     ensurePanelMounted();
     if (!running) return;
@@ -722,7 +748,16 @@
       return;
     }
 
-    // No deals on screen; refresh if interval elapsed and spinner isn't active.
+    // No deals on screen; only refresh inside the 5-minute drop window when enabled.
+    if (cfg.useDropWindow) {
+      const win = getDropWindowState(now);
+      if (!win.active) {
+        setStatus(`Waiting ${formatCountdown(win.secUntilStart)} for 5m drop...`);
+        return;
+      }
+    }
+
+    // Refresh if interval elapsed and spinner isn't active.
     const refreshWait = clampNum(cfg.refreshMs, 400, 60000, DEFAULT_CONFIG.refreshMs);
     if (now - lastRefreshAt >= refreshWait) {
       if (isRefreshingSpinnerVisible() && now - lastRefreshAt < 2500) {
@@ -788,6 +823,7 @@
       onAuctionBrowse: isOnAuctionBrowse(),
       openModal: Boolean(getOpenModal()),
       headerCoins: readHeaderCoins(),
+      dropWindow: getDropWindowState(Date.now()),
       refreshBtn,
       cardsCount: cards.length,
       cards: cards.map((c) => ({ price: c.price, label: c.label, el: c.el })),
@@ -997,6 +1033,34 @@
           return cfg.clickDelayMs;
         },
         { min: 0, max: 3000, step: 10 }
+      ).row
+    );
+
+    const dropRow = document.createElement('label');
+    dropRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:#d0d7de;cursor:pointer;';
+    const dropSpan = document.createElement('span');
+    dropSpan.textContent = '5m Drop Window';
+    const dropInput = document.createElement('input');
+    dropInput.type = 'checkbox';
+    dropInput.checked = Boolean(cfg.useDropWindow);
+    dropInput.style.cssText = 'margin:0;cursor:pointer;';
+    dropInput.addEventListener('change', () => {
+      cfg.useDropWindow = dropInput.checked;
+      saveConfig();
+    });
+    dropRow.appendChild(dropSpan);
+    dropRow.appendChild(dropInput);
+    fieldsWrap.appendChild(dropRow);
+
+    fieldsWrap.appendChild(
+      makeField(
+        'Window (±sec)',
+        cfg.dropWindowSec,
+        (v) => {
+          cfg.dropWindowSec = clampNum(v, 5, 145, DEFAULT_CONFIG.dropWindowSec);
+          return cfg.dropWindowSec;
+        },
+        { min: 5, max: 145, step: 5 }
       ).row
     );
 
