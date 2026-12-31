@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         2MF Auto Auction House
 // @namespace    https://2mobilefootball.com/
-// @version      1.2.0
+// @version      1.2.1
 // @description  Auto-refreshes and buys matching deals in the 2mobilefootball.com Auction House
 // @match        https://2mobilefootball.com/*
 // @match        https://*.2mobilefootball.com/*
@@ -19,7 +19,7 @@
   const STORAGE_KEY = '2mf_ah_cfg_v2';
   const LEGACY_STORAGE_KEY = '2mf_ah_cfg_v1';
   const TICK_MS = 40;
-  const FAILED_TTL_MS = 6000;
+  const FAILED_TTL_MS = 2000;
   const OPEN_TIMEOUT_MS = 1500;
   const BUY_STUCK_TIMEOUT_MS = 1800;
   const CONFIRM_TIMEOUT_MS = 500;
@@ -330,6 +330,14 @@
     return parseCoins(match[1]);
   }
 
+  function computeEndTimeBucket(text) {
+    const match = text.match(/(\d{2})\s*:\s*(\d{2})\s*:\s*(\d{2})/);
+    if (!match) return '';
+    const remSec = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+    if (!Number.isFinite(remSec)) return '';
+    return String(Math.round((Date.now() / 1000 + remSec) / 15));
+  }
+
   function buildCardObject(el) {
     const text = normText(el);
     if (!text) return null;
@@ -345,7 +353,17 @@
     if (price === null) return null;
 
     const label = text.slice(0, 60);
-    const key = `${text.replace(/\d{2}:\d{2}:\d{2}/g, '').slice(0, 80)}::${price}`;
+    const domId = (
+      el.getAttribute('data-id') ||
+      el.getAttribute('data-lot') ||
+      el.getAttribute('data-auction') ||
+      el.getAttribute('data-key') ||
+      el.id ||
+      ''
+    ).trim();
+    const key = domId
+      ? `id:${domId}`
+      : `${text.replace(/\d{2}\s*:\s*\d{2}\s*:\s*\d{2}/g, '').slice(0, 80)}::${computeEndTimeBucket(text)}::${price}`;
     return { el, price, key, label };
   }
 
@@ -826,7 +844,7 @@
       dropWindow: getDropWindowState(Date.now()),
       refreshBtn,
       cardsCount: cards.length,
-      cards: cards.map((c) => ({ price: c.price, label: c.label, el: c.el })),
+      cards: cards.map((c) => ({ key: c.key, price: c.price, label: c.label, el: c.el })),
       config: { ...cfg },
     };
     console.log('[2MF AH Debug]', info);
