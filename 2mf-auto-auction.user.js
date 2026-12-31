@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         2MF Auto Auction House
 // @namespace    https://2mobilefootball.com/
-// @version      1.3.0
+// @version      1.3.1
 // @description  Auto-refreshes and buys matching deals in the 2mobilefootball.com Auction House
 // @match        https://2mobilefootball.com/*
 // @match        https://*.2mobilefootball.com/*
@@ -19,7 +19,7 @@
   const STORAGE_KEY = '2mf_ah_cfg_v3';
   const LEGACY_STORAGE_KEYS = ['2mf_ah_cfg_v2', '2mf_ah_cfg_v1'];
   const TICK_MS = 40;
-  const NEW_DROP_DEBOUNCE_MS = 250;
+  const NEW_DROP_DEBOUNCE_MS = 150;
   const FAILED_TTL_MS = 2000;
   const OPEN_TIMEOUT_MS = 1500;
   const BUY_STUCK_TIMEOUT_MS = 1800;
@@ -117,6 +117,7 @@
   let pendingCardKey = null;
   let pendingPrice = 0;
   let baselineToast = '';
+  let preBuyToastNodes = new Set();
   let statusText = 'Idle';
   let intervalId = null;
   let domObserver = null;
@@ -466,7 +467,22 @@
     return null;
   }
 
+  function isBrowseLoading() {
+    const app = document.getElementById('app');
+    if (!app) return false;
+    const text = normText(app);
+    if (
+      text.includes('NOBODY IS SELLING') ||
+      text.includes('BUY NOW') ||
+      text.includes('START PRICE')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   function isRefreshingSpinnerVisible() {
+    if (isBrowseLoading()) return true;
     const app = document.getElementById('app');
     if (!app) return false;
     const candidates = app.querySelectorAll('[class*="spin"], [class*="load"], [aria-busy="true"]');
@@ -480,6 +496,48 @@
   function getToastText() {
     const toasts = document.getElementById('toasts');
     return toasts ? normText(toasts) : '';
+  }
+
+  function getNewToastTexts() {
+    const toasts = document.getElementById('toasts');
+    if (!toasts) return [];
+    const children = Array.from(toasts.children);
+    if (children.length > 0) {
+      const fresh = [];
+      for (const child of children) {
+        if (preBuyToastNodes.has(child)) continue;
+        const t = normText(child);
+        if (t) fresh.push(t);
+      }
+      return fresh;
+    }
+    const text = normText(toasts);
+    if (text && text !== baselineToast) return [text];
+    return [];
+  }
+
+  const TRANSIENT_LOSS_PHRASES = [
+    'ALREADY SOLD',
+    'SOMEONE ELSE',
+    'TOO LATE',
+    'NO LONGER',
+    'OUTBID',
+    'MISSED',
+    'GONE',
+    'ENDED',
+    'EXPIRED',
+    'UNAVAILABLE',
+    'FAILED',
+  ];
+
+  function hasTransientLossToast() {
+    const fresh = getNewToastTexts();
+    for (const text of fresh) {
+      for (const phrase of TRANSIENT_LOSS_PHRASES) {
+        if (text.includes(phrase)) return phrase;
+      }
+    }
+    return null;
   }
 
   function readHeaderCoins() {
@@ -520,10 +578,13 @@
   }
 
   function hasPositiveWinToast() {
-    const text = getToastText();
-    if (!text || text === baselineToast) return false;
-    if (text.includes('SOMEONE') || text.includes('ALREADY')) return false;
-    return /\b(BOUGHT|WON|PURCHASED|YOURS)\b/.test(text);
+    const fresh = getNewToastTexts();
+    const blocked = ['SOMEONE', 'ALREADY', 'TOO LATE', 'OUTBID', 'FAILED', 'MISSED'];
+    for (const text of fresh) {
+      if (blocked.some((w) => text.includes(w))) continue;
+      if (/\b(BOUGHT|WON|PURCHASED|YOURS)\b/.test(text)) return true;
+    }
+    return false;
   }
 
   function readRecentToastError() {
@@ -545,20 +606,7 @@
       }
     }
 
-    const transientPhrases = [
-      'ALREADY SOLD',
-      'SOMEONE ELSE',
-      'TOO LATE',
-      'NO LONGER',
-      'OUTBID',
-      'MISSED',
-      'GONE',
-      'ENDED',
-      'EXPIRED',
-      'UNAVAILABLE',
-      'FAILED',
-    ];
-    for (const phrase of transientPhrases) {
+    for (const phrase of TRANSIENT_LOSS_PHRASES) {
       if (text.includes(phrase)) {
         return { kind: 'transient', phrase };
       }
@@ -577,6 +625,7 @@
     modalClosedAt = 0;
     buyClickedAt = 0;
     preBuyCoins = null;
+    preBuyToastNodes = new Set();
   }
 
   function promotePanel(panel) {
@@ -728,6 +777,8 @@
         pendingPrice = currentBuy.price;
         preBuyCoins = readHeaderCoins();
         baselineToast = getToastText();
+        const toastsEl = document.getElementById('toasts');
+        preBuyToastNodes = new Set(toastsEl ? Array.from(toastsEl.children) : []);
         buyClickedAt = Date.now();
         setStatus(`Buying for ${currentBuy.price.toLocaleString()}c...`);
         clickElement(currentBuy.el);
@@ -784,19 +835,36 @@
     }
 
     if (phase === 'confirming') {
-      if (toastErr && toastErr.kind === 'transient') {
+      const curCoins = readHeaderCoins();
+      const newToasts = getNewToastTexts();
+      const lossPhrase = hasTransientLossToast() || (toastErr && toastErr.kind === 'transient' ? toastErr.phrase : null);
+      if (lossPhrase) {
+        console.log('[2MF AH] MISSED (toast)', {
+          price: pendingPrice,
+          coins: `${preBuyCoins} -> ${curCoins}`,
+          lossPhrase,
+          newToasts,
+        });
         markFailed(pendingCardKey);
         baselineToast = getToastText();
         resetPending();
         setStatus('Missed listing — not counted');
       } else {
-        const curCoins = readHeaderCoins();
-        const coinsDropped = preBuyCoins !== null && curCoins !== null && curCoins < preBuyCoins;
-        if (coinsDropped || hasPositiveWinToast()) {
+        const coinsDroppedExact =
+          preBuyCoins !== null &&
+          curCoins !== null &&
+          preBuyCoins - curCoins >= pendingPrice;
+        if (coinsDroppedExact || hasPositiveWinToast()) {
           buys += 1;
           spent += pendingPrice;
           updateCounters();
           const boughtPrice = pendingPrice;
+          console.log('[2MF AH] WON', {
+            price: boughtPrice,
+            coins: `${preBuyCoins} -> ${curCoins}`,
+            coinsDroppedExact,
+            newToasts,
+          });
           baselineToast = getToastText();
           resetPending();
           if (cfg.maxBuys > 0 && buys >= cfg.maxBuys) {
@@ -807,6 +875,11 @@
         } else if (now - modalClosedAt < CONFIRM_TIMEOUT_MS) {
           return;
         } else {
+          console.log('[2MF AH] MISSED (timeout)', {
+            price: pendingPrice,
+            coins: `${preBuyCoins} -> ${curCoins}`,
+            newToasts,
+          });
           markFailed(pendingCardKey);
           resetPending();
           setStatus('Missed listing — not counted');
@@ -843,7 +916,13 @@
       return;
     }
 
-    // Instant trigger: click the yellow "New" drop button (or New refresh button) immediately.
+    // Wait for an in-flight refresh to finish rendering before firing the next one.
+    const loading = isBrowseLoading();
+    if (loading && now - lastRefreshAt < 1500) {
+      return;
+    }
+
+    // Instant trigger: click the yellow "New" drop button (or New refresh button) once current load finishes.
     const newBtn = findNewDropButton();
     const refreshBtn = findRefreshButton();
     const isRefreshNew = Boolean(refreshBtn && normText(refreshBtn).includes('NEW'));
@@ -934,6 +1013,7 @@
       onAuctionBrowse: isOnAuctionBrowse(),
       openModal: Boolean(getOpenModal()),
       headerCoins: readHeaderCoins(),
+      browseLoading: isBrowseLoading(),
       dropWindow: getDropWindowState(Date.now()),
       refreshBtn,
       cardsCount: cards.length,
