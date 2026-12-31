@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         2MF Auto Auction House
 // @namespace    https://2mobilefootball.com/
-// @version      1.3.3
+// @version      1.3.4
 // @description  Auto-refreshes and buys matching deals in the 2mobilefootball.com Auction House
 // @match        https://2mobilefootball.com/*
 // @match        https://*.2mobilefootball.com/*
@@ -485,14 +485,22 @@
       return true;
     }
 
-    // Check 2: visible empty-state message element (not whole #app text).
-    const emptyPhrases = ['NOBODY IS SELLING', 'TRY A WIDER SEARCH', 'NO AUCTIONS'];
+    // Check 2: visible empty-state or card-state text element (not whole #app text).
+    const loadedPhrases = [
+      'NOBODY IS SELLING',
+      'TRY A WIDER SEARCH',
+      'NO AUCTIONS',
+      'ITEM SOLD',
+      'AUCTION COMPLETE',
+      'START PRICE',
+      'BUY NOW',
+    ];
     const msgEls = app.querySelectorAll('p, div, span, h2, h3');
     for (const el of msgEls) {
       if (!isVisible(el) || skip(el)) continue;
       const text = normText(el);
       if (!text || text.length >= 140) continue;
-      if (emptyPhrases.some((p) => text.includes(p))) return true;
+      if (loadedPhrases.some((p) => text.includes(p))) return true;
     }
 
     // Check 3: fallback listing card check if cards don't use .lot attributes.
@@ -963,7 +971,7 @@
 
     // Wait for an in-flight refresh to finish rendering before firing the next one.
     if (isBrowseLoading() && lastRefreshAt > 0 && now - lastRefreshAt < LOAD_FAILSAFE_MS) {
-      setStatus('Loading results...');
+      setStatus(`Loading... (#${refreshes})`);
       return;
     }
 
