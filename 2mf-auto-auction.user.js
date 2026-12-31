@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         2MF Auto Auction House
 // @namespace    https://2mobilefootball.com/
-// @version      1.3.1
+// @version      1.3.2
 // @description  Auto-refreshes and buys matching deals in the 2mobilefootball.com Auction House
 // @match        https://2mobilefootball.com/*
 // @match        https://*.2mobilefootball.com/*
@@ -19,11 +19,13 @@
   const STORAGE_KEY = '2mf_ah_cfg_v3';
   const LEGACY_STORAGE_KEYS = ['2mf_ah_cfg_v2', '2mf_ah_cfg_v1'];
   const TICK_MS = 40;
-  const NEW_DROP_DEBOUNCE_MS = 150;
+  const HOT_BURST_DEBOUNCE_MS = 100;
+  const HOT_BURST_DURATION_MS = 15000;
   const FAILED_TTL_MS = 2000;
   const OPEN_TIMEOUT_MS = 1500;
   const BUY_STUCK_TIMEOUT_MS = 1800;
-  const CONFIRM_TIMEOUT_MS = 500;
+  const COIN_SETTLE_MS = 350;
+  const CONFIRM_TIMEOUT_MS = 650;
 
   // Clean up any previous instance if re-pasted into DevTools Console.
   try {
@@ -110,6 +112,7 @@
   let spent = 0;
   let refreshes = 0;
   let lastRefreshAt = 0;
+  let hotBurstUntil = 0;
   let modalOpenedAt = 0;
   let modalClosedAt = 0;
   let buyClickedAt = 0;
@@ -727,7 +730,26 @@
     observerScheduled = false;
   }
 
+  function isNewDropSignaled(refreshBtn) {
+    if (findNewDropButton()) return true;
+    if (refreshBtn && normText(refreshBtn).includes('NEW')) return true;
+    const app = document.getElementById('app');
+    if (app && normText(app).includes('NEW PLAYERS ARE COMING IN')) return true;
+    return false;
+  }
+
   function handleOpenModal(modal, now) {
+    if (phase === 'buying' && buyClickedAt > 0) {
+      if (now - buyClickedAt > BUY_STUCK_TIMEOUT_MS) {
+        markFailed(pendingCardKey);
+        const closeBtn = findModalCloseButton(modal);
+        if (closeBtn) clickElement(closeBtn);
+        resetPending();
+        setStatus('Listing gone — resuming');
+      }
+      return;
+    }
+
     const buyBtn = findModalBuyNowButton(modal);
     if (!buyBtn) {
       // User likely opened SEARCH filter modal or another dialog.
@@ -854,7 +876,9 @@
           preBuyCoins !== null &&
           curCoins !== null &&
           preBuyCoins - curCoins >= pendingPrice;
-        if (coinsDroppedExact || hasPositiveWinToast()) {
+        const winToast = hasPositiveWinToast();
+        const coinsSettled = coinsDroppedExact && now - modalClosedAt >= COIN_SETTLE_MS;
+        if (winToast || coinsSettled) {
           buys += 1;
           spent += pendingPrice;
           updateCounters();
@@ -863,6 +887,8 @@
             price: boughtPrice,
             coins: `${preBuyCoins} -> ${curCoins}`,
             coinsDroppedExact,
+            coinsSettled,
+            winToast,
             newToasts,
           });
           baselineToast = getToastText();
@@ -916,23 +942,27 @@
       return;
     }
 
+    const newBtn = findNewDropButton();
+    const refreshBtn = findRefreshButton();
+    if (newBtn || isNewDropSignaled(refreshBtn)) {
+      hotBurstUntil = now + HOT_BURST_DURATION_MS;
+    }
+
     // Wait for an in-flight refresh to finish rendering before firing the next one.
     const loading = isBrowseLoading();
-    if (loading && now - lastRefreshAt < 1500) {
+    if (loading && now - lastRefreshAt < 1200) {
       return;
     }
 
-    // Instant trigger: click the yellow "New" drop button (or New refresh button) once current load finishes.
-    const newBtn = findNewDropButton();
-    const refreshBtn = findRefreshButton();
-    const isRefreshNew = Boolean(refreshBtn && normText(refreshBtn).includes('NEW'));
-    if (newBtn || isRefreshNew) {
-      if (now - lastRefreshAt >= NEW_DROP_DEBOUNCE_MS) {
+    // Hot drop burst: stays fast during AND for 15s after the yellow "New" indicator disappears.
+    if (now < hotBurstUntil) {
+      const targetBtn = newBtn || refreshBtn;
+      if (targetBtn && now - lastRefreshAt >= HOT_BURST_DEBOUNCE_MS) {
         lastRefreshAt = now;
         refreshes += 1;
         updateCounters();
-        setStatus('New drop! Refreshing...');
-        clickElement(newBtn || refreshBtn);
+        setStatus(`Hot drop burst... (#${refreshes})`);
+        clickElement(targetBtn);
       }
       return;
     }
@@ -972,6 +1002,7 @@
     running = true;
     resetPending();
     lastRefreshAt = 0;
+    hotBurstUntil = 0;
     baselineToast = getToastText();
     attachDomObserver();
     syncToggleButton();
@@ -982,6 +1013,7 @@
   function stop(reason = 'Stopped') {
     running = false;
     detachDomObserver();
+    hotBurstUntil = 0;
     resetPending();
     clearAllTimers();
     syncToggleButton();
@@ -1014,6 +1046,7 @@
       openModal: Boolean(getOpenModal()),
       headerCoins: readHeaderCoins(),
       browseLoading: isBrowseLoading(),
+      hotBurstRemainingMs: Math.max(0, hotBurstUntil - Date.now()),
       dropWindow: getDropWindowState(Date.now()),
       refreshBtn,
       cardsCount: cards.length,
