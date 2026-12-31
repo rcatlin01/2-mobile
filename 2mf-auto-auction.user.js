@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         2MF Auto Auction House
 // @namespace    https://2mobilefootball.com/
-// @version      1.2.1
+// @version      1.3.0
 // @description  Auto-refreshes and buys matching deals in the 2mobilefootball.com Auction House
 // @match        https://2mobilefootball.com/*
 // @match        https://*.2mobilefootball.com/*
@@ -16,9 +16,10 @@
 
   const PANEL_ID = 'tmf-ah-panel';
   const EVENT_PANEL_ID = 'tmf-auto-panel';
-  const STORAGE_KEY = '2mf_ah_cfg_v2';
-  const LEGACY_STORAGE_KEY = '2mf_ah_cfg_v1';
+  const STORAGE_KEY = '2mf_ah_cfg_v3';
+  const LEGACY_STORAGE_KEYS = ['2mf_ah_cfg_v2', '2mf_ah_cfg_v1'];
   const TICK_MS = 40;
+  const NEW_DROP_DEBOUNCE_MS = 250;
   const FAILED_TTL_MS = 2000;
   const OPEN_TIMEOUT_MS = 1500;
   const BUY_STUCK_TIMEOUT_MS = 1800;
@@ -43,8 +44,8 @@
   const DEFAULT_CONFIG = {
     maxBuyPrice: 500,
     maxBuys: 10,
-    refreshMs: 650,
-    clickDelayMs: 50,
+    refreshMs: 450,
+    clickDelayMs: 0,
     useDropWindow: true,
     dropWindowSec: 30,
   };
@@ -63,7 +64,7 @@
         return {
           maxBuyPrice: clampNum(parsed.maxBuyPrice, 0, 100000000, DEFAULT_CONFIG.maxBuyPrice),
           maxBuys: clampNum(parsed.maxBuys, 0, 10000, DEFAULT_CONFIG.maxBuys),
-          refreshMs: clampNum(parsed.refreshMs, 400, 60000, DEFAULT_CONFIG.refreshMs),
+          refreshMs: clampNum(parsed.refreshMs, 250, 60000, DEFAULT_CONFIG.refreshMs),
           clickDelayMs: clampNum(parsed.clickDelayMs, 0, 3000, DEFAULT_CONFIG.clickDelayMs),
           useDropWindow:
             parsed.useDropWindow !== undefined
@@ -72,16 +73,20 @@
           dropWindowSec: clampNum(parsed.dropWindowSec, 5, 145, DEFAULT_CONFIG.dropWindowSec),
         };
       }
-      const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
-      if (legacyRaw) {
+      for (const legacyKey of LEGACY_STORAGE_KEYS) {
+        const legacyRaw = localStorage.getItem(legacyKey);
+        if (!legacyRaw) continue;
         const legacy = JSON.parse(legacyRaw);
         return {
           maxBuyPrice: clampNum(legacy.maxBuyPrice, 0, 100000000, DEFAULT_CONFIG.maxBuyPrice),
           maxBuys: clampNum(legacy.maxBuys, 0, 10000, DEFAULT_CONFIG.maxBuys),
           refreshMs: DEFAULT_CONFIG.refreshMs,
           clickDelayMs: DEFAULT_CONFIG.clickDelayMs,
-          useDropWindow: DEFAULT_CONFIG.useDropWindow,
-          dropWindowSec: DEFAULT_CONFIG.dropWindowSec,
+          useDropWindow:
+            legacy.useDropWindow !== undefined
+              ? Boolean(legacy.useDropWindow)
+              : DEFAULT_CONFIG.useDropWindow,
+          dropWindowSec: clampNum(legacy.dropWindowSec, 5, 145, DEFAULT_CONFIG.dropWindowSec),
         };
       }
       return { ...DEFAULT_CONFIG };
@@ -114,6 +119,8 @@
   let baselineToast = '';
   let statusText = 'Idle';
   let intervalId = null;
+  let domObserver = null;
+  let observerScheduled = false;
   const failedCards = new Map();
   const timers = new Set();
 
@@ -609,6 +616,143 @@
     return `${mins}:${String(secs).padStart(2, '0')}`;
   }
 
+  function findNewDropButton() {
+    const app = document.getElementById('app');
+    if (!app) return null;
+    const buttons = app.querySelectorAll('button, [role="button"]');
+    for (const el of buttons) {
+      if (!isVisible(el) || el.closest('dialog#modal')) continue;
+      const text = normText(el);
+      if (text === 'NEW' || /^NEW\s+\d+$/.test(text)) return el;
+    }
+    return null;
+  }
+
+  function scheduleFastTick() {
+    if (!running || observerScheduled) return;
+    observerScheduled = true;
+    queueMicrotask(() => {
+      observerScheduled = false;
+      if (running) tick();
+    });
+  }
+
+  function attachDomObserver() {
+    detachDomObserver();
+    if (typeof MutationObserver !== 'function') return;
+
+    domObserver = new MutationObserver((mutations) => {
+      if (!running) return;
+      for (const m of mutations) {
+        const target = m.target;
+        if (target && target.closest && target.closest('#' + PANEL_ID)) continue;
+        scheduleFastTick();
+        return;
+      }
+    });
+
+    const app = document.getElementById('app');
+    if (app) {
+      domObserver.observe(app, { childList: true, subtree: true });
+    }
+    const modal = document.getElementById('modal');
+    if (modal) {
+      domObserver.observe(modal, {
+        attributes: true,
+        attributeFilter: ['open'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    const toasts = document.getElementById('toasts');
+    if (toasts) {
+      domObserver.observe(toasts, { childList: true, subtree: true });
+    }
+  }
+
+  function detachDomObserver() {
+    if (domObserver) {
+      domObserver.disconnect();
+      domObserver = null;
+    }
+    observerScheduled = false;
+  }
+
+  function handleOpenModal(modal, now) {
+    const buyBtn = findModalBuyNowButton(modal);
+    if (!buyBtn) {
+      // User likely opened SEARCH filter modal or another dialog.
+      setStatus('Paused (modal open)');
+      return;
+    }
+
+    if (phase !== 'opening' && phase !== 'buying') {
+      // User manually opened a card; don't unexpectedly buy it.
+      setStatus('Paused (card open)');
+      return;
+    }
+
+    const price = buyBtn.price;
+    if (price === null || (cfg.maxBuyPrice > 0 && price > cfg.maxBuyPrice)) {
+      markFailed(pendingCardKey);
+      const closeBtn = findModalCloseButton(modal);
+      if (closeBtn) clickElement(closeBtn);
+      resetPending();
+      setStatus('Skipped over max price');
+      return;
+    }
+
+    if (phase === 'opening') {
+      phase = 'buying';
+      pendingPrice = price;
+      buyClickedAt = 0;
+      const delay = clampNum(cfg.clickDelayMs, 0, 3000, DEFAULT_CONFIG.clickDelayMs);
+
+      const executeBuy = (openModal) => {
+        if (!running || phase !== 'buying') return;
+        if (!openModal) return;
+        const currentBuy = findModalBuyNowButton(openModal);
+        if (!currentBuy || currentBuy.price === null) {
+          markFailed(pendingCardKey);
+          resetPending();
+          return;
+        }
+        if (cfg.maxBuyPrice > 0 && currentBuy.price > cfg.maxBuyPrice) {
+          markFailed(pendingCardKey);
+          const closeBtn = findModalCloseButton(openModal);
+          if (closeBtn) clickElement(closeBtn);
+          resetPending();
+          setStatus('Skipped over max price');
+          return;
+        }
+        pendingPrice = currentBuy.price;
+        preBuyCoins = readHeaderCoins();
+        baselineToast = getToastText();
+        buyClickedAt = Date.now();
+        setStatus(`Buying for ${currentBuy.price.toLocaleString()}c...`);
+        clickElement(currentBuy.el);
+      };
+
+      if (delay === 0) {
+        executeBuy(modal);
+      } else {
+        setStatus(`Buying ${price.toLocaleString()}c in ${delay}ms`);
+        trackTimeout(() => {
+          executeBuy(getOpenModal());
+        }, delay);
+      }
+      return;
+    }
+
+    if (phase === 'buying' && buyClickedAt > 0 && now - buyClickedAt > BUY_STUCK_TIMEOUT_MS) {
+      markFailed(pendingCardKey);
+      const closeBtn = findModalCloseButton(modal);
+      if (closeBtn) clickElement(closeBtn);
+      resetPending();
+      setStatus('Listing gone — resuming');
+    }
+  }
+
   function tick() {
     ensurePanelMounted();
     if (!running) return;
@@ -628,80 +772,8 @@
     }
 
     const modal = getOpenModal();
-
     if (modal) {
-      const buyBtn = findModalBuyNowButton(modal);
-      if (!buyBtn) {
-        // User likely opened SEARCH filter modal or another dialog.
-        setStatus('Paused (modal open)');
-        return;
-      }
-
-      if (phase !== 'opening' && phase !== 'buying') {
-        // User manually opened a card; don't unexpectedly buy it.
-        setStatus('Paused (card open)');
-        return;
-      }
-
-      const price = buyBtn.price;
-      if (price === null || (cfg.maxBuyPrice > 0 && price > cfg.maxBuyPrice)) {
-        markFailed(pendingCardKey);
-        const closeBtn = findModalCloseButton(modal);
-        if (closeBtn) clickElement(closeBtn);
-        resetPending();
-        setStatus('Skipped over max price');
-        return;
-      }
-
-      if (phase === 'opening') {
-        phase = 'buying';
-        pendingPrice = price;
-        buyClickedAt = 0;
-        const delay = clampNum(cfg.clickDelayMs, 0, 3000, DEFAULT_CONFIG.clickDelayMs);
-
-        const executeBuy = (openModal) => {
-          if (!running || phase !== 'buying') return;
-          if (!openModal) return;
-          const currentBuy = findModalBuyNowButton(openModal);
-          if (!currentBuy || currentBuy.price === null) {
-            markFailed(pendingCardKey);
-            resetPending();
-            return;
-          }
-          if (cfg.maxBuyPrice > 0 && currentBuy.price > cfg.maxBuyPrice) {
-            markFailed(pendingCardKey);
-            const closeBtn = findModalCloseButton(openModal);
-            if (closeBtn) clickElement(closeBtn);
-            resetPending();
-            setStatus('Skipped over max price');
-            return;
-          }
-          pendingPrice = currentBuy.price;
-          preBuyCoins = readHeaderCoins();
-          baselineToast = getToastText();
-          buyClickedAt = Date.now();
-          setStatus(`Buying for ${currentBuy.price.toLocaleString()}c...`);
-          clickElement(currentBuy.el);
-        };
-
-        if (delay === 0) {
-          executeBuy(modal);
-        } else {
-          setStatus(`Buying ${price.toLocaleString()}c in ${delay}ms`);
-          trackTimeout(() => {
-            executeBuy(getOpenModal());
-          }, delay);
-        }
-        return;
-      }
-
-      if (phase === 'buying' && buyClickedAt > 0 && now - buyClickedAt > BUY_STUCK_TIMEOUT_MS) {
-        markFailed(pendingCardKey);
-        const closeBtn = findModalCloseButton(modal);
-        if (closeBtn) clickElement(closeBtn);
-        resetPending();
-        setStatus('Listing gone — resuming');
-      }
+      handleOpenModal(modal, now);
       return;
     }
 
@@ -762,7 +834,27 @@
       buyClickedAt = 0;
       setStatus(`Opening ${target.price.toLocaleString()}c deal...`);
       clickElement(target.el);
-      trackTimeout(tick, 15);
+      const immediateModal = getOpenModal();
+      if (immediateModal) {
+        handleOpenModal(immediateModal, Date.now());
+      } else {
+        trackTimeout(tick, 15);
+      }
+      return;
+    }
+
+    // Instant trigger: click the yellow "New" drop button (or New refresh button) immediately.
+    const newBtn = findNewDropButton();
+    const refreshBtn = findRefreshButton();
+    const isRefreshNew = Boolean(refreshBtn && normText(refreshBtn).includes('NEW'));
+    if (newBtn || isRefreshNew) {
+      if (now - lastRefreshAt >= NEW_DROP_DEBOUNCE_MS) {
+        lastRefreshAt = now;
+        refreshes += 1;
+        updateCounters();
+        setStatus('New drop! Refreshing...');
+        clickElement(newBtn || refreshBtn);
+      }
       return;
     }
 
@@ -776,12 +868,11 @@
     }
 
     // Refresh if interval elapsed and spinner isn't active.
-    const refreshWait = clampNum(cfg.refreshMs, 400, 60000, DEFAULT_CONFIG.refreshMs);
+    const refreshWait = clampNum(cfg.refreshMs, 250, 60000, DEFAULT_CONFIG.refreshMs);
     if (now - lastRefreshAt >= refreshWait) {
       if (isRefreshingSpinnerVisible() && now - lastRefreshAt < 2500) {
         return;
       }
-      const refreshBtn = findRefreshButton();
       if (!refreshBtn) {
         lastRefreshAt = now;
         setStatus('Refresh button not found');
@@ -803,6 +894,7 @@
     resetPending();
     lastRefreshAt = 0;
     baselineToast = getToastText();
+    attachDomObserver();
     syncToggleButton();
     setStatus('Running...');
     tick();
@@ -810,6 +902,7 @@
 
   function stop(reason = 'Stopped') {
     running = false;
+    detachDomObserver();
     resetPending();
     clearAllTimers();
     syncToggleButton();
@@ -1036,10 +1129,10 @@
         'Refresh (ms)',
         cfg.refreshMs,
         (v) => {
-          cfg.refreshMs = clampNum(v, 400, 60000, DEFAULT_CONFIG.refreshMs);
+          cfg.refreshMs = clampNum(v, 250, 60000, DEFAULT_CONFIG.refreshMs);
           return cfg.refreshMs;
         },
-        { min: 400, max: 60000, step: 50 }
+        { min: 250, max: 60000, step: 50 }
       ).row
     );
     fieldsWrap.appendChild(
