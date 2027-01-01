@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         2MF Auto Packs
 // @namespace    https://2mobilefootball.com/
-// @version      1.0.1
+// @version      1.0.2
 // @description  Automates opening saved packs in Store → My Packs on 2mobilefootball.com
 // @match        https://2mobilefootball.com/*
 // @match        https://*.2mobilefootball.com/*
@@ -15,7 +15,7 @@
   'use strict';
 
   const PANEL_ID = 'tmf-packs-panel';
-  const OTHER_PANEL_IDS = ['tmf-auto-panel', 'tmf-ah-panel'];
+  const OTHER_PANEL_IDS = ['tmf-auto-panel', 'tmf-ah-panel', 'tmf-buy-packs-panel'];
   const STORAGE_KEY = '2mf_packs_cfg_v1';
   const TICK_MS = 50;
 
@@ -275,6 +275,17 @@
 
   // ---- State machine ----
 
+  function isBigOpeningSummary(modal) {
+    if (!modal || modal.classList.contains('opening')) return false;
+    const dataWhat = modal.getAttribute('data-what') || '';
+    return normText(modal).includes('YOUR BIG OPENING') || /big opening/i.test(dataWhat);
+  }
+
+  function isMultiPackOpening(modal) {
+    if (!modal || !modal.classList.contains('opening')) return false;
+    return /\bPACK\s+\d+\s+OF\s+([2-9]|\d{2,})\b/.test(normText(modal));
+  }
+
   function tick() {
     ensurePanelMounted();
     if (!running) return;
@@ -288,6 +299,39 @@
       const action = findModalAction(modal);
       if (!action) return;
 
+      // Never click the final CONTINUE on the "YOUR BIG OPENING" summary screen.
+      if (isBigOpeningSummary(modal)) {
+        if (action.kind === 'quicksell') {
+          lastActionAt = now;
+          setStatus('Quick selling coins...');
+          clickElement(action.el);
+          return;
+        }
+        if (action.kind === 'continue') {
+          stop(`Done! Opened ${opened}`);
+          return;
+        }
+      }
+
+      if (action.kind === 'continue') {
+        if (isMultiPackOpening(modal)) {
+          // Final pack of a batch (e.g. "Pack 5 of 5"): click CONTINUE to open YOUR BIG OPENING.
+          lastActionAt = now;
+          opened += 1;
+          updateCounters();
+          setStatus('Opening summary...');
+          clickElement(action.el);
+          return;
+        }
+        // Single-pack result screen: don't dismiss it so the user can view the outcome.
+        if (modal.classList.contains('opening')) {
+          opened += 1;
+          updateCounters();
+        }
+        stop(`Done! Opened ${opened}`);
+        return;
+      }
+
       lastActionAt = now;
       if (action.kind === 'skip') {
         setStatus('Skipping animation...');
@@ -299,16 +343,6 @@
         setStatus(`Next pack (#${opened})...`);
       } else if (action.kind === 'quicksell') {
         setStatus('Quick selling coins...');
-      } else if (action.kind === 'continue') {
-        if (modal.classList.contains('opening')) {
-          opened += 1;
-          updateCounters();
-        }
-        const dataWhat = modal.getAttribute('data-what') || '';
-        if (normText(modal).includes('YOUR BIG OPENING') || /big opening/i.test(dataWhat)) {
-          finishedSummary = true;
-        }
-        setStatus('Continuing...');
       }
       clickElement(action.el);
       return;
