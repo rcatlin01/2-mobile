@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         2MF Auto Auction House
 // @namespace    https://2mobilefootball.com/
-// @version      1.3.4
+// @version      1.4.0
 // @description  Auto-refreshes and buys matching deals in the 2mobilefootball.com Auction House
 // @match        https://2mobilefootball.com/*
 // @match        https://*.2mobilefootball.com/*
@@ -21,6 +21,7 @@
   const TICK_MS = 40;
   const HOT_BURST_DEBOUNCE_MS = 100;
   const HOT_BURST_DURATION_MS = 15000;
+  const DROP_COOLDOWN_MS = 120000;
   const LOAD_FAILSAFE_MS = 3500;
   const FAILED_TTL_MS = 2000;
   const OPEN_TIMEOUT_MS = 1500;
@@ -47,6 +48,7 @@
   const DEFAULT_CONFIG = {
     maxBuyPrice: 500,
     maxBuys: 10,
+    maxBuysPerDrop: 2,
     refreshMs: 450,
     clickDelayMs: 0,
     useDropWindow: true,
@@ -67,6 +69,7 @@
         return {
           maxBuyPrice: clampNum(parsed.maxBuyPrice, 0, 100000000, DEFAULT_CONFIG.maxBuyPrice),
           maxBuys: clampNum(parsed.maxBuys, 0, 10000, DEFAULT_CONFIG.maxBuys),
+          maxBuysPerDrop: clampNum(parsed.maxBuysPerDrop, 0, 1000, DEFAULT_CONFIG.maxBuysPerDrop),
           refreshMs: clampNum(parsed.refreshMs, 250, 60000, DEFAULT_CONFIG.refreshMs),
           clickDelayMs: clampNum(parsed.clickDelayMs, 0, 3000, DEFAULT_CONFIG.clickDelayMs),
           useDropWindow:
@@ -83,6 +86,7 @@
         return {
           maxBuyPrice: clampNum(legacy.maxBuyPrice, 0, 100000000, DEFAULT_CONFIG.maxBuyPrice),
           maxBuys: clampNum(legacy.maxBuys, 0, 10000, DEFAULT_CONFIG.maxBuys),
+          maxBuysPerDrop: DEFAULT_CONFIG.maxBuysPerDrop,
           refreshMs: DEFAULT_CONFIG.refreshMs,
           clickDelayMs: DEFAULT_CONFIG.clickDelayMs,
           useDropWindow:
@@ -110,10 +114,15 @@
   let running = false;
   let phase = 'idle'; // 'idle' | 'opening' | 'buying' | 'confirming'
   let buys = 0;
+  let dropBuys = 0;
   let spent = 0;
   let refreshes = 0;
   let lastRefreshAt = 0;
   let hotBurstUntil = 0;
+  let lastWinAt = 0;
+  let lastWinWindowIndex = null;
+  let cappedWindowIndex = null;
+  let dropCooldownUntil = 0;
   let modalOpenedAt = 0;
   let modalClosedAt = 0;
   let buyClickedAt = 0;
@@ -151,7 +160,10 @@
   }
 
   function updateCounters() {
-    if (ui.counters) {
+    if (!ui.counters) return;
+    if (cfg.maxBuysPerDrop > 0) {
+      ui.counters.textContent = `Buys: ${buys} (${dropBuys}/${cfg.maxBuysPerDrop}) • ${spent.toLocaleString()}c • Ref: ${refreshes}`;
+    } else {
       ui.counters.textContent = `Buys: ${buys} (${spent.toLocaleString()}c) • Ref: ${refreshes}`;
     }
   }
@@ -673,13 +685,48 @@
   }
 
   function getDropWindowState(nowMs) {
-    const secIn5Min = ((Math.floor(nowMs / 1000) % 300) + 300) % 300;
+    const nowSec = Math.floor(nowMs / 1000);
+    const secIn5Min = ((nowSec % 300) + 300) % 300;
     const windowSec = clampNum(cfg.dropWindowSec, 5, 145, DEFAULT_CONFIG.dropWindowSec);
     const distToMark = Math.min(secIn5Min, 300 - secIn5Min);
+    const windowIndex = Math.floor((nowSec + windowSec) / 300);
+    const secUntilNextWindow = Math.max(0, (windowIndex + 1) * 300 - windowSec - nowSec);
     return {
       active: distToMark <= windowSec,
       secUntilStart: Math.max(0, 300 - windowSec - secIn5Min),
+      windowIndex,
+      secUntilNextWindow,
     };
+  }
+
+  function refreshDropBudget(now) {
+    const win = getDropWindowState(now);
+    if (cfg.useDropWindow) {
+      if (cappedWindowIndex !== null && win.windowIndex !== cappedWindowIndex) {
+        dropBuys = 0;
+        cappedWindowIndex = null;
+        dropCooldownUntil = 0;
+        lastWinWindowIndex = null;
+        updateCounters();
+      } else if (dropBuys > 0 && lastWinWindowIndex !== null && win.windowIndex !== lastWinWindowIndex) {
+        dropBuys = 0;
+        lastWinWindowIndex = null;
+        updateCounters();
+      }
+      return;
+    }
+
+    if (dropCooldownUntil > 0 && now >= dropCooldownUntil) {
+      dropBuys = 0;
+      dropCooldownUntil = 0;
+      cappedWindowIndex = null;
+      lastWinWindowIndex = null;
+      updateCounters();
+    } else if (dropBuys > 0 && dropCooldownUntil === 0 && lastWinAt > 0 && now - lastWinAt >= DROP_COOLDOWN_MS) {
+      dropBuys = 0;
+      lastWinWindowIndex = null;
+      updateCounters();
+    }
   }
 
   function formatCountdown(totalSec) {
@@ -901,11 +948,16 @@
         const coinsSettled = coinsDroppedExact && now - modalClosedAt >= COIN_SETTLE_MS;
         if (winToast || coinsSettled) {
           buys += 1;
+          dropBuys += 1;
+          lastWinAt = now;
+          lastWinWindowIndex = getDropWindowState(now).windowIndex;
           spent += pendingPrice;
           updateCounters();
           const boughtPrice = pendingPrice;
           console.log('[2MF AH] WON', {
             price: boughtPrice,
+            dropBuys,
+            maxBuysPerDrop: cfg.maxBuysPerDrop,
             coins: `${preBuyCoins} -> ${curCoins}`,
             coinsDroppedExact,
             coinsSettled,
@@ -916,6 +968,16 @@
           resetPending();
           if (cfg.maxBuys > 0 && buys >= cfg.maxBuys) {
             stop('Done: hit max buys');
+            return;
+          }
+          if (cfg.maxBuysPerDrop > 0 && dropBuys >= cfg.maxBuysPerDrop) {
+            hotBurstUntil = 0;
+            if (cfg.useDropWindow) {
+              cappedWindowIndex = getDropWindowState(now).windowIndex;
+            } else {
+              dropCooldownUntil = now + DROP_COOLDOWN_MS;
+            }
+            setStatus(`Drop cap (${dropBuys}/${cfg.maxBuysPerDrop}) reached`);
             return;
           }
           setStatus(`Won (${boughtPrice.toLocaleString()}c)!`);
@@ -943,6 +1005,21 @@
     }
 
     if (phase !== 'idle') return;
+
+    refreshDropBudget(now);
+    if (cfg.maxBuysPerDrop > 0 && dropBuys >= cfg.maxBuysPerDrop) {
+      hotBurstUntil = 0;
+      if (cfg.useDropWindow) {
+        const win = getDropWindowState(now);
+        if (cappedWindowIndex === null) cappedWindowIndex = win.windowIndex;
+        setStatus(`Drop cap (${dropBuys}/${cfg.maxBuysPerDrop}) • next ${formatCountdown(win.secUntilNextWindow)}`);
+      } else {
+        if (dropCooldownUntil === 0) dropCooldownUntil = now + DROP_COOLDOWN_MS;
+        const remSec = Math.ceil((dropCooldownUntil - now) / 1000);
+        setStatus(`Drop cap (${dropBuys}/${cfg.maxBuysPerDrop}) • wait ${formatCountdown(remSec)}`);
+      }
+      return;
+    }
 
     // Look for the first qualifying deal in DOM order (left-to-right).
     const target = findFirstQualifyingCard();
@@ -1021,8 +1098,14 @@
     resetPending();
     lastRefreshAt = 0;
     hotBurstUntil = 0;
+    dropBuys = 0;
+    lastWinAt = 0;
+    lastWinWindowIndex = null;
+    cappedWindowIndex = null;
+    dropCooldownUntil = 0;
     baselineToast = getToastText();
     attachDomObserver();
+    updateCounters();
     syncToggleButton();
     setStatus('Running...');
     tick();
@@ -1032,8 +1115,14 @@
     running = false;
     detachDomObserver();
     hotBurstUntil = 0;
+    dropBuys = 0;
+    lastWinAt = 0;
+    lastWinWindowIndex = null;
+    cappedWindowIndex = null;
+    dropCooldownUntil = 0;
     resetPending();
     clearAllTimers();
+    updateCounters();
     syncToggleButton();
     setStatus(reason);
   }
@@ -1065,6 +1154,8 @@
       headerCoins: readHeaderCoins(),
       browseLoading: isBrowseLoading(),
       hotBurstRemainingMs: Math.max(0, hotBurstUntil - Date.now()),
+      dropBuys,
+      maxBuysPerDrop: cfg.maxBuysPerDrop,
       dropWindow: getDropWindowState(Date.now()),
       refreshBtn,
       cardsCount: cards.length,
@@ -1251,6 +1342,22 @@
         (v) => {
           cfg.maxBuys = clampNum(v, 0, 10000, DEFAULT_CONFIG.maxBuys);
           return cfg.maxBuys;
+        },
+        { min: 0, step: 1 }
+      ).row
+    );
+    fieldsWrap.appendChild(
+      makeField(
+        'Max / Drop (0=∞)',
+        cfg.maxBuysPerDrop,
+        (v) => {
+          cfg.maxBuysPerDrop = clampNum(v, 0, 1000, DEFAULT_CONFIG.maxBuysPerDrop);
+          if (cfg.maxBuysPerDrop === 0 || dropBuys < cfg.maxBuysPerDrop) {
+            cappedWindowIndex = null;
+            dropCooldownUntil = 0;
+          }
+          updateCounters();
+          return cfg.maxBuysPerDrop;
         },
         { min: 0, step: 1 }
       ).row
